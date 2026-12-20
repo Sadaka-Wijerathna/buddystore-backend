@@ -12,6 +12,7 @@ import jwt from 'jsonwebtoken';
 import config from '../config';
 import { dispatchNotification } from './notification.controller';
 import { syncTelegramProfile, resolveTgFileUrl } from './auth.controller';
+import { getPaymentSettings, savePaymentSettings, normalizePaymentSettings, validatePaymentSettings } from '../lib/paymentSettings';
 
 // ─── Get all bots with stats ───────────────────────────────────────────────
 export const getBots = async (_req: AuthRequest, res: Response): Promise<void> => {
@@ -618,6 +619,7 @@ export const getUsers = async (req: AuthRequest, res: Response): Promise<void> =
           lastLoginAt: true,
           photoUrl: true,
           createdAt: true,
+          walletBalance: true,
           orders: { select: { receiptUrl: true, createdAt: true } },
           superBadge: { select: { status: true, expiresAt: true } },
         },
@@ -2490,6 +2492,33 @@ export const adminGetSettings = async (_req: AuthRequest, res: Response): Promis
   }
 };
 
+// GET /admin/payment-methods
+export const adminGetPaymentMethods = async (_req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    res.json({ success: true, data: await getPaymentSettings() });
+  } catch (error) {
+    console.error('[adminGetPaymentMethods]', error);
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+};
+
+// PUT /admin/payment-methods  { ...PaymentSettings }
+export const adminUpdatePaymentMethods = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const settings = normalizePaymentSettings(req.body);
+    const errors = validatePaymentSettings(settings);
+    if (errors.length > 0) {
+      res.status(400).json({ success: false, message: errors[0], errors });
+      return;
+    }
+    await savePaymentSettings(settings);
+    res.json({ success: true, message: 'Payment methods saved', data: settings });
+  } catch (error) {
+    console.error('[adminUpdatePaymentMethods]', error);
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+};
+
 export const adminUpdateSettings = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const updates = req.body as Record<string, string>;
@@ -2588,39 +2617,67 @@ export const adminAdjustWallet = async (req: AuthRequest, res: Response): Promis
     const userId = req.params.id as string;
     const { amount, description } = req.body;
 
-    if (amount === undefined) {
-      res.status(400).json({ success: false, message: 'Amount is required' });
+    const numAmount = Math.round(Number(amount) * 100) / 100;
+    if (amount === undefined || amount === null || amount === '' || !Number.isFinite(numAmount) || numAmount === 0) {
+      res.status(400).json({ success: false, message: 'Enter an amount other than 0' });
+      return;
+    }
+    if (Math.abs(numAmount) > 1_000_000) {
+      res.status(400).json({ success: false, message: 'Amount is too large' });
+      return;
+    }
+    const note = typeof description === 'string' && description.trim() ? description.trim().slice(0, 200) : 'Admin manual adjustment';
+
+    // The Super Badge never touches walletBalance (badge holders' wallet orders are
+    // simply not charged), so the real balance is always walletBalance.
+    const result = await prisma.$transaction(async (tx) => {
+      const user = await tx.user.findUnique({ where: { id: userId }, select: { walletBalance: true } });
+      if (!user) return { error: 404 as const };
+      if (user.walletBalance + numAmount < 0) return { error: 'insufficient' as const, current: user.walletBalance };
+
+      // Conditional update so a concurrent spend can't push the balance below 0
+      const updated = await tx.user.updateMany({
+        where: { id: userId, ...(numAmount < 0 && { walletBalance: { gte: -numAmount } }) },
+        data: { walletBalance: { increment: numAmount } },
+      });
+      if (updated.count === 0) return { error: 'insufficient' as const, current: user.walletBalance };
+
+      await tx.walletTransaction.create({
+        data: { userId, amount: Math.abs(numAmount), type: numAmount > 0 ? 'EARNED' : 'SPENT', description: note },
+      });
+      return { newBalance: Math.round((user.walletBalance + numAmount) * 100) / 100 };
+    });
+
+    if ('error' in result) {
+      if (result.error === 404) {
+        res.status(404).json({ success: false, message: 'User not found' });
+      } else {
+        res.status(400).json({ success: false, message: `Can't remove more than the current balance (LKR ${(result.current ?? 0).toLocaleString()})` });
+      }
       return;
     }
 
-    const numAmount = Number(amount);
-    const absAmount = Math.abs(numAmount);
-    const txType = numAmount >= 0 ? 'EARNED' : 'SPENT';
-
-    // Update balance and create transaction in a single database transaction
-    await prisma.$transaction([
-      prisma.user.update({
-        where: { id: userId },
-        data: { walletBalance: { increment: numAmount } }
-      }),
-      prisma.walletTransaction.create({
-        data: {
-          userId,
-          amount: absAmount,         // always positive; type conveys direction
-          type: txType,
-          description: description || 'Admin manual adjustment'
-        }
-      })
-    ]);
+    const clientIp =
+      (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() ??
+      req.socket?.remoteAddress ?? 'unknown';
+    prisma.auditLog.create({
+      data: {
+        action: AuditAction.WALLET_ADJUST,
+        adminId: req.user!.id,
+        targetUserId: userId,
+        ip: clientIp,
+        metadata: JSON.stringify({ amount: numAmount, description: note, newBalance: result.newBalance }),
+      },
+    }).catch((e: unknown) => console.error('[adminAdjustWallet] Audit log write failed:', e));
 
     dispatchNotification(
       userId,
       'wallet_bonus',
-      `Wallet Adjusted (${numAmount >= 0 ? '+' : ''}${numAmount})`,
-      description || 'Admin performed a manual adjustment to your wallet.'
+      numAmount > 0 ? `LKR ${numAmount.toLocaleString()} added to your wallet` : `LKR ${Math.abs(numAmount).toLocaleString()} removed from your wallet`,
+      note,
     ).catch(e => console.error(e));
 
-    res.json({ success: true, message: 'Wallet adjusted successfully' });
+    res.json({ success: true, message: 'Wallet adjusted successfully', data: { walletBalance: result.newBalance } });
   } catch (error) {
     console.error('[adminAdjustWallet]', error);
     res.status(500).json({ success: false, message: 'Server error' });

@@ -51,8 +51,11 @@ describe('Badge API', () => {
     it('should return active badge status', async () => {
       mockPrisma.user.findUnique.mockResolvedValue(fakeUser as any);
       mockPrisma.superBadge.findUnique.mockResolvedValue({
+        id: 'badge-1',
         status: 'ACTIVE',
-        expiresAt: new Date(Date.now() + 86400000) // Tomorrow
+        expiresAt: new Date(Date.now() + 86400000), // Tomorrow
+        createdAt: new Date(),
+        plan: { name: 'Pro', durationDays: 30 },
       } as any);
 
       const res = await request(app)

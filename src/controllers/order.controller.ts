@@ -9,6 +9,7 @@ import { mainBot } from '../bots/main.bot';
 import { notifyAdminsOfNewOrder } from '../lib/telegram-notifications';
 import config from '../config';
 import { hasActiveBadge } from './badge.controller';
+import { getPaymentSettings, isMethodEnabled } from '../lib/paymentSettings';
 /** Emit a real-time alert to all connected admin clients */
 function notifyAdmins(event: string, payload: Record<string, unknown>) {
   try {
@@ -512,6 +513,12 @@ export const createBatchOrders = async (req: AuthRequest, res: Response): Promis
 
     const remainingToPay = totalPriceRequired - walletUsed;
     const fullyPaidByWallet = remainingToPay <= 0;
+
+    // Admin can switch payment methods off in /admin/payment-methods
+    if (!fullyPaidByWallet && !isMethodEnabled(await getPaymentSettings(), paymentMethod)) {
+      res.status(400).json({ success: false, message: 'This payment method is not available right now. Please choose another one.' });
+      return;
+    }
 
     // Receipt is required for Bank, Crypto, and Binance Pay unless fully paid by wallet
     if (!fullyPaidByWallet && (paymentMethod === 'BANK' || paymentMethod === 'CRYPTO' || paymentMethod === 'BINANCE') && !req.file) {

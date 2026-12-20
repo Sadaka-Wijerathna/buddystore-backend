@@ -64,7 +64,7 @@ jest.mock('telegram', () => ({
     isUserAuthorized: jest.fn().mockResolvedValue(false),
   })),
   Api: {},
-}));
+}), { virtual: true }); // package isn't installed; virtual keeps the mock working
 
 // ─── Mock web-push ────────────────────────────────────────────────────────────
 jest.mock('web-push', () => ({

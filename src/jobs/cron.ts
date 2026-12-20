@@ -162,8 +162,15 @@ export function initCronJobs() {
       });
 
       let processedCount = 0;
+      const { invalidateBadgeCache } = await import('../controllers/badge.controller');
       for (const badge of expiredBadges) {
-        await prisma.superBadge.delete({ where: { id: badge.id } });
+        // Re-check in the delete itself: if the user renewed after findMany ran,
+        // the new expiry is in the future and the badge must be kept.
+        const removed = await prisma.superBadge.deleteMany({
+          where: { id: badge.id, status: 'ACTIVE', expiresAt: { lt: now } },
+        });
+        if (removed.count === 0) continue;
+        invalidateBadgeCache(badge.userId);
 
         const { dispatchNotification } = await import('../controllers/notification.controller');
         await dispatchNotification(

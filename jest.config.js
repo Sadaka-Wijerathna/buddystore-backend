@@ -23,6 +23,7 @@ module.exports = {
     '^../lib/prisma$': '<rootDir>/src/__tests__/__mocks__/prisma.ts',
     '^../../lib/prisma$': '<rootDir>/src/__tests__/__mocks__/prisma.ts',
     '^../../../lib/prisma$': '<rootDir>/src/__tests__/__mocks__/prisma.ts',
+    '^\\./prisma$': '<rootDir>/src/__tests__/__mocks__/prisma.ts', // imports from inside src/lib
     // Silence socket.io in tests
     '^../lib/socket$': '<rootDir>/src/__tests__/__mocks__/socket.ts',
     '^../../lib/socket$': '<rootDir>/src/__tests__/__mocks__/socket.ts',

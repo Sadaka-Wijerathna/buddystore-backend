@@ -210,6 +210,10 @@ router.patch('/bank-accounts/reorder', requireSuperAdmin, adminController.adminR
 router.patch('/bank-accounts/:id', requireSuperAdmin, upload.single('logo'), adminController.adminUpdateBankAccount);
 router.delete('/bank-accounts/:id', requireSuperAdmin, adminController.adminDeleteBankAccount);
 
+// Payment methods (Binance Pay, crypto, Stars — on/off and details shown at checkout)
+router.get('/payment-methods', adminController.adminGetPaymentMethods);
+router.put('/payment-methods', requireSuperAdmin, adminController.adminUpdatePaymentMethods);
+
 // Affiliates
 /**
  * @swagger

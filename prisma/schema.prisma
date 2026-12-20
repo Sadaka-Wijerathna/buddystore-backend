@@ -52,6 +52,7 @@ model User {
   notifications     Notification[]
   pushSubscriptions PushSubscription[]
   superBadge        SuperBadge?
+  pdfComments       PdfComment[]
 
   @@map("users")
 }
@@ -413,6 +414,7 @@ model PdfSeries {
   subcategory   PdfSubCategory? @relation(fields: [subcategoryId], references: [id], onDelete: Cascade)
   category      PdfCategory?    @relation(fields: [categoryId], references: [id], onDelete: Cascade)
   pdfs          FreePdf[]
+  comments      PdfComment[]
   createdAt     DateTime        @default(now())
   updatedAt     DateTime        @updatedAt
 
@@ -431,6 +433,31 @@ model FreePdf {
 
   @@index([seriesId, order])
   @@map("free_pdfs")
+}
+
+// Comments on a PDF series. Shown to everyone as "Anonymous" — userId is kept
+// only for ownership (delete your own) and moderation, never sent to clients.
+model PdfComment {
+  id        String    @id @default(uuid())
+  seriesId  String
+  userId    String
+  body      String
+  createdAt DateTime  @default(now())
+  // Replies: parentId is the top-level comment of the thread (replies are one level
+  // deep, like YouTube); replyToId is the exact comment answered, if it was a reply.
+  parentId  String?
+  replyToId String?
+  series    PdfSeries @relation(fields: [seriesId], references: [id], onDelete: Cascade)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  parent    PdfComment?  @relation("PdfCommentThread", fields: [parentId], references: [id], onDelete: Cascade)
+  replies   PdfComment[] @relation("PdfCommentThread")
+  replyTo   PdfComment?  @relation("PdfCommentReplyTo", fields: [replyToId], references: [id], onDelete: SetNull)
+  answers   PdfComment[] @relation("PdfCommentReplyTo")
+
+  @@index([seriesId, createdAt])
+  @@index([userId, createdAt])
+  @@index([parentId, createdAt])
+  @@map("pdf_comments")
 }
 
 // ─────────────────────────────────────────

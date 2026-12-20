@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import { clientBadge } from '../lib/badgeState';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { randomInt, randomUUID } from 'crypto';
@@ -582,7 +583,7 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       where: { userId: user.id },
       select: { id: true, expiresAt: true, status: true },
     });
-    const activeBadge = (superBadge?.status === 'ACTIVE' && superBadge.expiresAt > new Date()) ? superBadge : undefined;
+    const activeBadge = clientBadge(superBadge);
 
     res.json({
       success: true,
@@ -849,7 +850,7 @@ export const refreshToken = async (req: AuthRequest, res: Response): Promise<voi
       where: { userId: user.id },
       select: { id: true, expiresAt: true, status: true },
     });
-    const activeBadge = (superBadge?.status === 'ACTIVE' && superBadge.expiresAt > new Date()) ? superBadge : undefined;
+    const activeBadge = clientBadge(superBadge);
 
     res.json({
       success: true,
@@ -1062,7 +1063,7 @@ export const getPhoto = async (req: AuthRequest, res: Response): Promise<void> =
       where: { userId: req.user!.id },
       select: { id: true, expiresAt: true, status: true },
     });
-    const activeBadge = (superBadge?.status === 'ACTIVE' && superBadge.expiresAt > new Date()) ? superBadge : undefined;
+    const activeBadge = clientBadge(superBadge);
 
     res.json({ 
       success: true, 
@@ -1205,8 +1206,7 @@ export const telegramWidgetLogin = async (req: Request, res: Response): Promise<
       where: { userId: user.id },
       select: { id: true, expiresAt: true, status: true },
     });
-    const activeBadge =
-      superBadge?.status === 'ACTIVE' && superBadge.expiresAt > new Date() ? superBadge : undefined;
+    const activeBadge = clientBadge(superBadge);
 
     res.json({
       success: true,
@@ -1372,8 +1372,7 @@ export const telegramOidcCallback = async (req: Request, res: Response): Promise
       where:  { userId: user.id },
       select: { id: true, expiresAt: true, status: true },
     });
-    const activeBadge =
-      superBadge?.status === 'ACTIVE' && superBadge.expiresAt > new Date() ? superBadge : undefined;
+    const activeBadge = clientBadge(superBadge);
 
     res.json({
       success: true,

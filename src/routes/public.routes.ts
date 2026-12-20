@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import * as publicController from '../controllers/public.controller';
 import * as pdfController from '../controllers/pdf.controller';
+import * as pdfCommentController from '../controllers/pdfComment.controller';
 import { authenticate } from '../middleware/auth.middleware';
 
 
@@ -82,6 +83,7 @@ router.get('/special-collections/:slug', publicController.getPublicSpecialCollec
  *         description: List of bank accounts
  */
 router.get('/bank-accounts', publicController.getPublicBankAccounts);
+router.get('/payment-methods', publicController.getPublicPaymentMethods);
 
 /**
  * @swagger
@@ -210,6 +212,21 @@ router.get('/pdf-series/category/:categorySlug', pdfController.getPublicPdfSerie
  *         description: PDF file stream
  */
 router.get('/pdfs/download/:id', pdfController.downloadFreePdf);
+
+// Series comments: anyone can read, signed-in users post (shown as Anonymous).
+// Reading checks the token only when one is sent, so guests can see comments.
+router.get(
+  '/pdfs/:seriesSlug/comments',
+  (req, res, next) => (req.headers.authorization ? authenticate(req, res, next) : next()),
+  pdfCommentController.getSeriesComments
+);
+router.get(
+  '/pdfs/comments/:id/replies',
+  (req, res, next) => (req.headers.authorization ? authenticate(req, res, next) : next()),
+  pdfCommentController.getCommentReplies
+);
+router.post('/pdfs/:seriesSlug/comments', authenticate, pdfCommentController.createSeriesComment);
+router.delete('/pdfs/comments/:id', authenticate, pdfCommentController.deleteSeriesComment);
 
 /**
  * @swagger

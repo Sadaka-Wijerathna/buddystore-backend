@@ -5,6 +5,8 @@ import { dispatchNotification } from './notification.controller';
 import { resolveTgFileUrl } from './auth.controller';
 import { AuthRequest } from '../middleware/auth.middleware';
 import { getIO } from '../lib/socket';
+import { getPaymentSettings, isMethodEnabled } from '../lib/paymentSettings';
+import { addDays, isBadgeLive, isRenewalPending } from '../lib/badgeState';
 
 // ─── In-memory TTL cache for hasActiveBadge ───────────────────────────────────
 // Avoids a DB round-trip on every page load for authenticated users.
@@ -28,17 +30,14 @@ export async function hasActiveBadge(userId: string): Promise<boolean> {
     where: { userId },
     select: { status: true, expiresAt: true },
   });
-  const value = badge?.status === 'ACTIVE' && badge.expiresAt > new Date();
+  const value = isBadgeLive(badge);
   badgeCache.set(userId, { value, expiresAt: now + BADGE_CACHE_TTL_MS });
   return value;
 }
 
-// ─── Activate a badge (status only — wallet is NOT modified) ─────────────────
-async function activateBadge(badgeId: string, _userId: string): Promise<void> {
-  await prisma.superBadge.update({
-    where: { id: badgeId },
-    data: { status: 'ACTIVE' },
-  });
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+class BadgeRequestError extends Error {
+  constructor(public status: number, message: string) { super(message); }
 }
 
 
@@ -90,14 +89,16 @@ export const getBadgeStatus = async (req: AuthRequest, res: Response): Promise<v
       return;
     }
 
-    const isActive = badge.status === 'ACTIVE' && badge.expiresAt > new Date();
+    const isActive = isBadgeLive(badge);
 
     res.json({
       success: true,
       data: {
         id: badge.id,
-        status: badge.status,
+        // A renewal under review still counts as an active badge for the website
+        status: isActive ? 'ACTIVE' : badge.status,
         isActive,
+        renewalPending: isRenewalPending(badge),
         expiresAt: badge.expiresAt,
         planName: badge.plan.name,
         durationDays: badge.plan.durationDays,
@@ -136,6 +137,12 @@ export const purchaseBadge = async (req: AuthRequest, res: Response): Promise<vo
       return;
     }
 
+    // Admin can switch payment methods off in /admin/payment-methods
+    if (paymentMethod !== 'WALLET' && !isMethodEnabled(await getPaymentSettings(), paymentMethod)) {
+      res.status(400).json({ success: false, message: 'This payment method is not available right now. Please choose another one.' });
+      return;
+    }
+
     // Fetch plan
     const plan = await prisma.superBadgePlan.findUnique({
       where: { id: planId },
@@ -147,86 +154,57 @@ export const purchaseBadge = async (req: AuthRequest, res: Response): Promise<vo
       return;
     }
 
-    // ── Wallet payment: deduct price then activate immediately ────────────────
+    // ── Wallet payment: first purchase only (renewals can't use the wallet) ──
     if (paymentMethod === 'WALLET') {
-      const user = await prisma.user.findUnique({
-        where: { id: userId },
-        select: { walletBalance: true },
-      });
-
-      const currentBalance = user?.walletBalance ?? 0;
-      if (currentBalance < plan.price) {
-        res.status(400).json({
-          success: false,
-          message: `Insufficient wallet balance. Need $${plan.price.toFixed(2)}, have $${currentBalance.toFixed(2)}`,
-        });
+      const current = await prisma.superBadge.findUnique({ where: { userId }, select: { status: true, expiresAt: true } });
+      if (isBadgeLive(current)) {
+        res.status(400).json({ success: false, message: "Super Badge renewals can't be paid from the wallet. Please use bank transfer, Binance Pay or crypto." });
         return;
       }
-
-      // Compute expiry — extend if already has a badge
-      const existingBadge = await prisma.superBadge.findUnique({
-        where: { userId },
-        select: { id: true, expiresAt: true, status: true },
-      });
-
-      const baseDate = (existingBadge && existingBadge.status === 'ACTIVE' && existingBadge.expiresAt > new Date())
-        ? existingBadge.expiresAt
-        : new Date();
-
-      const expiresAt = new Date(baseDate);
-      expiresAt.setDate(expiresAt.getDate() + plan.durationDays);
-
-      if (existingBadge) {
-        // Extend existing badge
-        await prisma.$transaction([
-          prisma.superBadge.update({
-            where: { id: existingBadge.id },
-            data: {
-              planId: plan.id,
-              expiresAt,
-              status: 'ACTIVE',
-              paymentMethod: 'WALLET',
-              receiptUrl: null,
-            },
-          }),
-          prisma.user.update({
-            where: { id: userId },
+      let expiresAt: Date;
+      let extended: boolean;
+      try {
+        ({ expiresAt, extended } = await prisma.$transaction(async (tx) => {
+          // Conditional decrement: never lets the balance go negative, and two
+          // fast clicks can't both pass a stale balance check.
+          const charged = await tx.user.updateMany({
+            where: { id: userId, walletBalance: { gte: plan.price } },
             data: { walletBalance: { decrement: plan.price } },
-          }),
-          prisma.walletTransaction.create({
+          });
+          if (charged.count === 0) {
+            throw new BadgeRequestError(400, `Insufficient wallet balance. This plan costs ${plan.price.toFixed(2)}.`);
+          }
+
+          const now = new Date();
+          const existing = await tx.superBadge.findUnique({
+            where: { userId },
+            select: { status: true, expiresAt: true },
+          });
+          const live = isBadgeLive(existing, now);
+          // Renewal stacks on top of the remaining time; otherwise it starts now
+          const newExpiry = addDays(live ? existing!.expiresAt : now, plan.durationDays);
+
+          await tx.superBadge.upsert({
+            where: { userId },
+            create: { userId, planId: plan.id, status: 'ACTIVE', expiresAt: newExpiry, paymentMethod: 'WALLET' },
+            update: { planId: plan.id, status: 'ACTIVE', expiresAt: newExpiry, paymentMethod: 'WALLET', receiptUrl: null },
+          });
+          await tx.walletTransaction.create({
             data: {
               userId,
               amount: plan.price,
               type: 'BADGE_PURCHASE',
-              description: `Super Badge extended — ${plan.name}`,
+              description: `Super Badge ${live ? 'extended' : 'purchased'} — ${plan.name}`,
             },
-          }),
-        ]);
-      } else {
-        // Create new badge and activate
-        await prisma.$transaction([
-          prisma.superBadge.create({
-            data: {
-              userId,
-              planId: plan.id,
-              status: 'ACTIVE',
-              expiresAt,
-              paymentMethod: 'WALLET',
-            },
-          }),
-          prisma.user.update({
-            where: { id: userId },
-            data: { walletBalance: { decrement: plan.price } },
-          }),
-          prisma.walletTransaction.create({
-            data: {
-              userId,
-              amount: plan.price,
-              type: 'BADGE_PURCHASE',
-              description: `Super Badge purchased — ${plan.name}`,
-            },
-          }),
-        ]);
+          });
+          return { expiresAt: newExpiry, extended: live };
+        }));
+      } catch (e) {
+        if (e instanceof BadgeRequestError) {
+          res.status(e.status).json({ success: false, message: e.message });
+          return;
+        }
+        throw e;
       }
 
       await dispatchNotification(
@@ -249,61 +227,76 @@ export const purchaseBadge = async (req: AuthRequest, res: Response): Promise<vo
 
       res.json({
         success: true,
-        message: existingBadge ? 'Super Badge extended successfully' : 'Super Badge activated!',
+        message: extended ? 'Super Badge extended successfully' : 'Super Badge activated!',
         data: { expiresAt },
       });
       return;
     }
 
-    // ── Bank / Crypto / Binance payment: upload receipt and set to PENDING_PAYMENT ──────────────
+    // ── Bank / Crypto / Binance payment: save proof, wait for admin review ────
     if (paymentMethod !== 'WALLET') {
+      const existingBadge = await prisma.superBadge.findUnique({
+        where: { userId },
+        select: { status: true, expiresAt: true },
+      });
+      // Renewal: any receipt-based method (bank, Binance, crypto) — never the wallet
+      const isRenewal = isBadgeLive(existingBadge);
+
+      // Validate the proof before uploading anything
       let receiptUrl: string | null = null;
       if (paymentMethod === 'BANK' || paymentMethod === 'BINANCE') {
         if (!req.file) {
           res.status(400).json({ success: false, message: 'Receipt is required' });
           return;
         }
-        receiptUrl = await uploadReceipt(
-          req.file.buffer,
-          `badge-receipt-${Date.now()}-${Math.random().toString(36).slice(2)}`
-        );
-      } else if (paymentMethod === 'CRYPTO') {
-        const { txHash } = req.body;
+      } else {
+        const txHash = typeof req.body.txHash === 'string' ? req.body.txHash.trim() : '';
         if (!txHash) {
           res.status(400).json({ success: false, message: 'TX Hash is required for Crypto' });
           return;
         }
         receiptUrl = `CRYPTO_TXID:${txHash}`;
       }
-
-      // Check if they already have an active/pending badge
-      const existingBadge = await prisma.superBadge.findUnique({
-        where: { userId },
-      });
-
-      if (existingBadge) {
-        if (existingBadge.status === 'PENDING_PAYMENT') {
-          // Overwrite the existing pending request
-          await prisma.superBadge.update({
-            where: { id: existingBadge.id },
-            data: { planId: plan.id, paymentMethod, receiptUrl },
-          });
-        } else if (existingBadge.status === 'ACTIVE') {
-          res.status(400).json({ success: false, message: 'Cannot extend an active badge via Bank/Crypto yet. Please wait until it expires or use Wallet.' });
-          return;
-        }
-      } else {
-        await prisma.superBadge.create({
-          data: {
-            userId,
-            planId: plan.id,
-            status: 'PENDING_PAYMENT',
-            expiresAt: new Date(0), // Placeholder until confirmed
-            paymentMethod: paymentMethod as any, // Cast to any to handle schema enum issues safely for now
-            receiptUrl,
-          },
-        });
+      if (req.file) {
+        receiptUrl = await uploadReceipt(
+          req.file.buffer,
+          `badge-receipt-${Date.now()}-${Math.random().toString(36).slice(2)}`
+        );
       }
+
+      if (isRenewal) {
+        // Keep the current expiry so perks stay on while the admin reviews the receipt.
+        // A second receipt for the same renewal simply replaces the first one.
+        await prisma.superBadge.update({
+          where: { userId },
+          data: { planId: plan.id, status: 'PENDING_PAYMENT', paymentMethod, receiptUrl },
+        });
+        invalidateBadgeCache(userId);
+        await dispatchNotification(
+          null,
+          'system',
+          '💳 Super Badge Renewal',
+          `A badge holder renewed with ${plan.name} via ${paymentMethod}. Please verify the receipt.`
+        );
+        res.json({ success: true, message: 'Renewal submitted for review. Your badge stays active meanwhile.' });
+        return;
+      }
+
+      // No badge, a pending one (replaced with this newer proof) or an expired one
+      // the nightly cleanup hasn't removed yet — all become a fresh pending request.
+      await prisma.superBadge.upsert({
+        where: { userId },
+        create: {
+          userId,
+          planId: plan.id,
+          status: 'PENDING_PAYMENT',
+          expiresAt: new Date(0), // set for real when an admin confirms
+          paymentMethod,
+          receiptUrl,
+        },
+        update: { planId: plan.id, status: 'PENDING_PAYMENT', expiresAt: new Date(0), paymentMethod, receiptUrl },
+      });
+      invalidateBadgeCache(userId);
 
       // Notify admins
       await dispatchNotification(
@@ -332,7 +325,7 @@ export const adminConfirmBadge = async (req: AuthRequest, res: Response): Promis
 
     const badge = await prisma.superBadge.findUnique({
       where: { id: badgeId },
-      include: { plan: { select: { name: true, durationDays: true } }, user: { select: { id: true, walletBalance: true } } },
+      include: { plan: { select: { name: true, durationDays: true } } },
     });
 
     if (!badge) {
@@ -345,17 +338,20 @@ export const adminConfirmBadge = async (req: AuthRequest, res: Response): Promis
       return;
     }
 
-    // Recalculate expiry from now (in case it was pending for a long time)
-    const expiresAt = new Date();
-    const planDurationDays = (badge as any).plan?.durationDays ?? 30;
-    expiresAt.setDate(expiresAt.getDate() + planDurationDays);
+    // Renewal: add on top of the time left. First purchase: count from confirmation.
+    const now = new Date();
+    const renewal = badge.expiresAt > now;
+    const expiresAt = addDays(renewal ? badge.expiresAt : now, badge.plan.durationDays);
 
-    await prisma.superBadge.update({
-      where: { id: badgeId },
-      data: { expiresAt },
+    // Only flips a badge that is still pending — a second click gets a 400
+    const confirmed = await prisma.superBadge.updateMany({
+      where: { id: badgeId, status: 'PENDING_PAYMENT' },
+      data: { status: 'ACTIVE', expiresAt },
     });
-
-    await activateBadge(badgeId, badge.userId);
+    if (confirmed.count === 0) {
+      res.status(400).json({ success: false, message: 'Badge was already handled' });
+      return;
+    }
 
     // Invalidate cache immediately so the next request sees ACTIVE
     invalidateBadgeCache(badge.userId);
@@ -363,8 +359,10 @@ export const adminConfirmBadge = async (req: AuthRequest, res: Response): Promis
     await dispatchNotification(
       badge.userId,
       'badge_activated',
-      '🏅 Super Badge Activated!',
-      `Your Super Badge payment was confirmed! Badge active until ${expiresAt.toLocaleDateString()}. Enjoy unlimited previews & saveable videos!`
+      renewal ? '🏅 Super Badge Renewed!' : '🏅 Super Badge Activated!',
+      renewal
+        ? `Your renewal payment was confirmed. Your Super Badge now runs until ${expiresAt.toLocaleDateString()}.`
+        : `Your Super Badge payment was confirmed! Badge active until ${expiresAt.toLocaleDateString()}. Enjoy unlimited previews & saveable videos!`
     );
 
     // Push real-time event so the frontend stops polling immediately
@@ -377,7 +375,7 @@ export const adminConfirmBadge = async (req: AuthRequest, res: Response): Promis
 
     res.json({
       success: true,
-      message: 'Badge confirmed and activated',
+      message: renewal ? 'Renewal confirmed' : 'Badge confirmed and activated',
       data: { expiresAt },
     });
   } catch (error) {
@@ -396,7 +394,7 @@ export const adminRejectBadge = async (req: AuthRequest, res: Response): Promise
 
     const badge = await prisma.superBadge.findUnique({
       where: { id: badgeId },
-      select: { status: true, userId: true },
+      select: { status: true, userId: true, expiresAt: true },
     });
 
     if (!badge) {
@@ -406,6 +404,23 @@ export const adminRejectBadge = async (req: AuthRequest, res: Response): Promise
 
     if (badge.status !== 'PENDING_PAYMENT') {
       res.status(400).json({ success: false, message: 'Can only reject PENDING_PAYMENT badges' });
+      return;
+    }
+
+    // Rejected renewal: the badge they already paid for keeps running
+    if (isRenewalPending(badge)) {
+      await prisma.superBadge.updateMany({
+        where: { id: badgeId, status: 'PENDING_PAYMENT' },
+        data: { status: 'ACTIVE' },
+      });
+      invalidateBadgeCache(badge.userId);
+      await dispatchNotification(
+        badge.userId,
+        'badge_rejected',
+        '❌ Super Badge Renewal Rejected',
+        `Your renewal receipt was rejected. Your current Super Badge stays active until ${badge.expiresAt.toLocaleDateString()}. Please contact support or try again with a valid receipt.`
+      );
+      res.json({ success: true, message: 'Renewal rejected — current badge kept' });
       return;
     }
 

@@ -3,6 +3,7 @@ import { AuthRequest } from '../middleware/auth.middleware';
 import prisma from '../lib/prisma';
 import { hasActiveBadge } from './badge.controller';
 import { memCache } from '../lib/cache';
+import { getPaymentSettings } from '../lib/paymentSettings';
 
 // GET /api/v1/public/u/:telegramId
 // Returns only telegramUsername — used by the /u/[telegramId] redirect page
@@ -334,6 +335,19 @@ export const getPublicSettings = async (_req: Request, res: Response): Promise<v
     res.json({ success: true, data: map });
   } catch (error) {
     console.error('[getPublicSettings]', error);
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+};
+
+// GET /api/v1/public/payment-methods — checkout details for Binance Pay, crypto and Stars
+export const getPublicPaymentMethods = async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const settings = await getPaymentSettings();
+    // Short cache: admins expect an edit to show up at checkout quickly.
+    res.set('Cache-Control', 'public, max-age=30');
+    res.json({ success: true, data: settings });
+  } catch (error) {
+    console.error('[getPublicPaymentMethods]', error);
     res.status(500).json({ success: false, message: 'Server error' });
   }
 };
