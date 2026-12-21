@@ -20,6 +20,7 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1194.0",
     "@mtcute/convert": "^0.32.3",
     "@mtcute/node": "^0.32.3",
     "@prisma/adapter-pg": "^7.5.0",

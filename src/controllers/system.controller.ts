@@ -5,6 +5,8 @@ import os from 'os';
 import prisma from '../lib/prisma';
 import config from '../config';
 import { dbQueryLatency, importerVpcLatency, botPendingUpdates } from '../lib/metrics';
+import cloudinary from '../lib/cloudinary';
+import { isR2Configured, getR2BucketUsage } from '../lib/r2';
 
 interface BotWebhookStatus {
   name: string;
@@ -428,4 +430,74 @@ export const pingEndpoints = async (req: Request, res: Response): Promise<void> 
       telegramApiMs: tgResult.status === 'fulfilled' ? tgResult.value : null,
     },
   });
+};
+
+// ─── Storage providers (Cloudinary + Cloudflare R2) ─────────────────────────
+// Cached for 5 minutes: Cloudinary's Admin API is rate-limited (500 calls/hour)
+// and listing the R2 bucket gets slower as it grows.
+const STORAGE_CACHE_TTL_MS = 5 * 60 * 1000;
+const R2_FREE_STORAGE_BYTES = 10 * 1000 * 1000 * 1000; // 10 GB free per month
+let cachedStorage: { timestamp: number; data: unknown } | null = null;
+
+export const getStorageStatistics = async (req: Request, res: Response): Promise<void> => {
+  const force = req.query.refresh === '1';
+  if (!force && cachedStorage && Date.now() - cachedStorage.timestamp < STORAGE_CACHE_TTL_MS) {
+    res.json({ success: true, data: cachedStorage.data, cached: true });
+    return;
+  }
+
+  const [cloudinaryResult, r2Result, pdfCounts] = await Promise.allSettled([
+    cloudinary.api.usage(),
+    isR2Configured() ? getR2BucketUsage() : Promise.reject(new Error('R2 is not configured on this server')),
+    Promise.all([
+      prisma.freePdf.count({ where: { fileUrl: { contains: '.r2.dev/' } } }),
+      prisma.freePdf.count({ where: { fileUrl: { contains: 'res.cloudinary.com' } } }),
+    ]),
+  ]);
+
+  let cloudinaryData: Record<string, unknown> = { ok: false };
+  if (cloudinaryResult.status === 'fulfilled') {
+    const u: any = cloudinaryResult.value;
+    cloudinaryData = {
+      ok: true,
+      cloudName: (cloudinary.config() as any).cloud_name ?? null,
+      plan: u.plan,
+      lastUpdated: u.last_updated,
+      credits: { used: u.credits?.usage ?? 0, limit: u.credits?.limit ?? 0, usedPercent: u.credits?.used_percent ?? 0 },
+      storage: { bytes: u.storage?.usage ?? 0, credits: u.storage?.credits_usage ?? 0 },
+      bandwidth: { bytes: u.bandwidth?.usage ?? 0, credits: u.bandwidth?.credits_usage ?? 0 },
+      transformations: { count: u.transformations?.usage ?? 0, credits: u.transformations?.credits_usage ?? 0 },
+      objects: u.objects?.usage ?? u.resources ?? 0,
+      maxFileBytes: { image: u.media_limits?.image_max_size_bytes ?? null, raw: u.media_limits?.raw_max_size_bytes ?? null },
+    };
+  } else {
+    cloudinaryData = { ok: false, error: (cloudinaryResult.reason as any)?.message ?? 'Cloudinary usage request failed' };
+  }
+
+  let r2Data: Record<string, unknown> = { ok: false };
+  if (r2Result.status === 'fulfilled') {
+    const u = r2Result.value;
+    r2Data = {
+      ok: true,
+      bucket: u.bucket,
+      publicUrl: u.publicUrl,
+      objects: u.objects,
+      bytes: u.bytes,
+      freeBytes: R2_FREE_STORAGE_BYTES,
+      usedPercent: Math.round((u.bytes / R2_FREE_STORAGE_BYTES) * 1000) / 10,
+    };
+  } else {
+    r2Data = { ok: false, error: (r2Result.reason as any)?.message ?? 'R2 request failed' };
+  }
+
+  const data = {
+    timestamp: new Date().toISOString(),
+    cloudinary: cloudinaryData,
+    r2: r2Data,
+    pdfs: pdfCounts.status === 'fulfilled'
+      ? { onR2: pdfCounts.value[0], onCloudinary: pdfCounts.value[1] }
+      : null,
+  };
+  cachedStorage = { timestamp: Date.now(), data };
+  res.json({ success: true, data, cached: false });
 };

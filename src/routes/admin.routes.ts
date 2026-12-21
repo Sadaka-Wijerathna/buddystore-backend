@@ -264,6 +264,7 @@ router.delete('/telegram/jobs/:id', telegramController.deleteJobController);
 // ─── Realtime Server Infrastructure & Statistics ─────────────────────────────
 router.get('/servers/status', systemController.getServerStatistics);
 router.post('/servers/ping', systemController.pingEndpoints);
+router.get('/servers/storage', systemController.getStorageStatistics);
 
 export default router;
 

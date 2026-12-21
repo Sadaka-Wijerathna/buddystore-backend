@@ -22,4 +22,14 @@ const upload = multer({
   limits: { fileSize: 10 * 1024 * 1024 }, // 10 MB max
 });
 
+/**
+ * PDF uploads go to Cloudflare R2 (no 10 MB Cloudinary cap), so allow larger files.
+ * Images still use the default 10 MB `upload` above.
+ */
+export const pdfUpload = multer({
+  storage,
+  fileFilter,
+  limits: { fileSize: 50 * 1024 * 1024 }, // 50 MB max per file
+});
+
 export default upload;

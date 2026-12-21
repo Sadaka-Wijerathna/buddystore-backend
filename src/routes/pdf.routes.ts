@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import * as pdfController from '../controllers/pdf.controller';
 import { authenticate, requireAdmin } from '../middleware/auth.middleware';
-import upload from '../middleware/upload.middleware';
+import upload, { pdfUpload } from '../middleware/upload.middleware';
 
 const router = Router();
 
@@ -28,7 +28,7 @@ router.delete('/pdf-series/:id', pdfController.deletePdfSeries);
 
 // PDFs
 router.get('/pdfs', pdfController.getAdminPdfs);
-router.post('/pdfs', upload.fields([{ name: 'file', maxCount: 1 }, { name: 'files', maxCount: 50 }]), pdfController.uploadFreePdf);
+router.post('/pdfs', pdfUpload.fields([{ name: 'file', maxCount: 1 }, { name: 'files', maxCount: 50 }]), pdfController.uploadFreePdf);
 router.delete('/pdfs/:id', pdfController.deleteFreePdf);
 router.delete('/pdfs', pdfController.deleteAllFreePdfsBySeries);
 router.patch('/pdfs/reorder', pdfController.reorderFreePdfs);

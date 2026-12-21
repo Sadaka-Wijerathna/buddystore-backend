@@ -6,6 +6,7 @@ import prisma from '../lib/prisma';
 import { AuthRequest } from '../middleware/auth.middleware';
 import { uploadBanner, uploadPdf } from '../lib/cloudinary';
 import cloudinaryLib from '../lib/cloudinary';
+import { isR2Configured, isR2Url, uploadPdfToR2, deleteR2Objects } from '../lib/r2';
 
 /**
  * Extract the Cloudinary public_id (including extension for raw files)
@@ -36,6 +37,18 @@ async function destroyCloudinaryAssets(
         .catch((err) => console.error('[cloudinary.destroy]', resource_type, publicId, err))
     )
   );
+}
+
+/** Store a PDF: Cloudflare R2 when configured, otherwise Cloudinary (legacy fallback). */
+async function storePdf(buffer: Buffer, filename: string): Promise<string> {
+  return isR2Configured() ? uploadPdfToR2(buffer, filename) : uploadPdf(buffer, filename);
+}
+
+/** Delete stored PDF files, wherever each one lives (R2 or Cloudinary). */
+async function destroyPdfFiles(urls: (string | null | undefined)[]): Promise<void> {
+  const r2 = urls.filter(isR2Url);
+  const rest = urls.filter((u) => !isR2Url(u));
+  await Promise.all([deleteR2Objects(r2), destroyCloudinaryAssets(rest, 'raw')]);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -154,7 +167,7 @@ export const downloadFreePdf = async (req: Request, res: Response): Promise<void
     // Build a signed Cloudinary API download URL.
     // private_download_url hits api.cloudinary.com (authenticated),
     // bypassing delivery restrictions / 'Blocked for delivery' on assets.
-    const publicId = extractCloudinaryPublicId(pdf.fileUrl);
+    const publicId = isR2Url(pdf.fileUrl) ? '' : extractCloudinaryPublicId(pdf.fileUrl);
     let fetchUrl = pdf.fileUrl;
 
     if (publicId) {
@@ -319,7 +332,7 @@ export const deletePdfCategory = async (req: AuthRequest, res: Response): Promis
     const banners = allSeries.map((s) => s.bannerUrl);
     const pdfUrls = allSeries.flatMap((s) => s.pdfs.map((p) => p.fileUrl));
     await destroyCloudinaryAssets(banners, 'image');
-    await destroyCloudinaryAssets(pdfUrls, 'raw');
+    await destroyPdfFiles(pdfUrls);
   } catch (error) {
     console.error('[deletePdfCategory]', error);
     res.status(500).json({ success: false, message: 'Server error' });
@@ -391,7 +404,7 @@ export const deletePdfSubCategory = async (req: AuthRequest, res: Response): Pro
     const banners = seriesUnder.map((s) => s.bannerUrl);
     const pdfUrls = seriesUnder.flatMap((s) => s.pdfs.map((p) => p.fileUrl));
     await destroyCloudinaryAssets(banners, 'image');
-    await destroyCloudinaryAssets(pdfUrls, 'raw');
+    await destroyPdfFiles(pdfUrls);
   } catch (error) {
     console.error('[deletePdfSubCategory]', error);
     res.status(500).json({ success: false, message: 'Server error' });
@@ -502,7 +515,7 @@ export const deletePdfSeries = async (req: AuthRequest, res: Response): Promise<
     // Fire-and-forget Cloudinary cleanup
     if (series) {
       await destroyCloudinaryAssets([series.bannerUrl], 'image');
-      await destroyCloudinaryAssets(series.pdfs.map((p) => p.fileUrl), 'raw');
+      await destroyPdfFiles(series.pdfs.map((p) => p.fileUrl));
     }
   } catch (error) {
     console.error('[deletePdfSeries]', error);
@@ -657,7 +670,7 @@ export const uploadFreePdf = async (req: AuthRequest, res: Response): Promise<vo
         // Use only the subfolder part, as 'buddystore/pdfs' is handle by the library
         const safeTitle = currentTitle.toLowerCase().replace(/[^a-z0-9]/g, '-').replace(/-+/g, '-').slice(0, 50);
         const filename = `${seriesId}/${safeTitle}_${Date.now()}.pdf`;
-        const fileUrl = await uploadPdf(file.buffer, filename);
+        const fileUrl = await storePdf(file.buffer, filename);
         
         const bytes = file.size;
         const fileSize = bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
@@ -689,7 +702,7 @@ export const deleteFreePdf = async (req: AuthRequest, res: Response): Promise<vo
     await prisma.freePdf.delete({ where: { id } });
     res.json({ success: true, message: 'PDF deleted' });
     // Fire-and-forget Cloudinary cleanup
-    if (pdf) await destroyCloudinaryAssets([pdf.fileUrl], 'raw');
+    if (pdf) await destroyPdfFiles([pdf.fileUrl]);
   } catch (error) {
     console.error('[deleteFreePdf]', error);
     res.status(500).json({ success: false, message: 'Server error' });
@@ -712,7 +725,7 @@ export const deleteAllFreePdfsBySeries = async (req: AuthRequest, res: Response)
     res.json({ success: true, message: 'All PDFs in series deleted' });
     
     // Fire-and-forget Cloudinary cleanup
-    await destroyCloudinaryAssets(pdfs.map(p => p.fileUrl), 'raw');
+    await destroyPdfFiles(pdfs.map(p => p.fileUrl));
   } catch (error) {
     console.error('[deleteAllFreePdfsBySeries]', error);
     res.status(500).json({ success: false, message: 'Server error' });
