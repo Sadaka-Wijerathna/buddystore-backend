@@ -5,8 +5,24 @@ import { videoDeliveryQueue } from './video.queue';
 import { getIO } from '../lib/socket';
 
 import { syncTelegramProfile } from '../controllers/auth.controller';
+import { categoryBots } from '../bots/category.bot';
 
 export function initCronJobs() {
+  // ── Video preview backfill — every 10 minutes (+ once shortly after boot) ─
+  // Any video whose preview thumbnail failed to upload (network blip, restart
+  // mid-upload, Cloudinary timeout) is retried by the bot that received it.
+  const backfillPreviews = async () => {
+    for (const bot of Object.values(categoryBots)) {
+      try {
+        await bot.backfillMissingThumbnails(100);
+      } catch (err) {
+        console.error(`[Cron] Preview backfill failed for ${bot.name}:`, err);
+      }
+    }
+  };
+  setTimeout(() => { backfillPreviews(); }, 60_000);
+  cron.schedule('*/10 * * * *', backfillPreviews);
+
   // ── Stale Job Cleanup — every 10 minutes ─────────────────────────────────
   // If a job is stuck in PROCESSING for > 10 min (e.g. server crashed mid-delivery),
   // reset it to PENDING so the worker can pick it up again.

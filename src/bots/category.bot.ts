@@ -248,9 +248,8 @@ export class CategoryBot {
     const videoNote = ctx.message?.video_note;
     if (!videoNote) return;
 
-    // Video notes don't have thumbnails in the Telegram API
     console.log(`[${this.name}] ✅ Queuing video note: ${videoNote.file_unique_id}`);
-    this.queueMediaSave(videoNote.file_id, videoNote.file_unique_id, botRecord.id, 'video', undefined, String(videoNote.file_size || 0), videoNote.duration);
+    this.queueMediaSave(videoNote.file_id, videoNote.file_unique_id, botRecord.id, 'video', (videoNote as any).thumbnail?.file_id, String(videoNote.file_size || 0), videoNote.duration);
     await ctx.react('👍').catch(() => {});
   }
 
@@ -290,8 +289,11 @@ export class CategoryBot {
     duration?: number
   ) {
     // Deduplicate in memory: if uniqueId already queued, skip
-    if (!this.pendingVideoBatch.find(v => v.telegramUniqueId === telegramUniqueId)) {
+    const queued = this.pendingVideoBatch.find(v => v.telegramUniqueId === telegramUniqueId);
+    if (!queued) {
       this.pendingVideoBatch.push({ fileId, telegramUniqueId, thumbnailFileId, mediaType, fileSize, duration });
+    } else if (!queued.thumbnailFileId && thumbnailFileId) {
+      queued.thumbnailFileId = thumbnailFileId;
     }
     if (!this.batchTimer) {
       this.batchTimer = setTimeout(() => {
@@ -314,15 +316,31 @@ export class CategoryBot {
       if (!seen.has(item.telegramUniqueId)) {
         seen.add(item.telegramUniqueId);
         uniqueBatch.push(item);
+      } else if (item.thumbnailFileId) {
+        const first = uniqueBatch.find(v => v.telegramUniqueId === item.telegramUniqueId);
+        if (first && !first.thumbnailFileId) first.thumbnailFileId = item.thumbnailFileId;
       }
     }
 
     try {
       const existing = await prisma.videos.findMany({
         where: { telegramUniqueId: { in: uniqueBatch.map(v => v.telegramUniqueId) } },
-        select: { telegramUniqueId: true }
+        select: { id: true, telegramUniqueId: true, thumbnailUrl: true, botId: true, mediaType: true }
       });
       const existingIds = new Set(existing.map(v => v.telegramUniqueId));
+
+      // Re-sent videos that are already saved but still have no preview:
+      // store the fresh thumbnail id and upload it now (same bot only — file_ids are per bot).
+      const repair: { id: string; thumbnailFileId: string }[] = [];
+      for (const row of existing) {
+        if (row.thumbnailUrl || row.mediaType !== 'video' || row.botId !== botDbId) continue;
+        const item = uniqueBatch.find(v => v.telegramUniqueId === row.telegramUniqueId);
+        if (item?.thumbnailFileId) repair.push({ id: row.id, thumbnailFileId: item.thumbnailFileId });
+      }
+      if (repair.length > 0) {
+        await Promise.all(repair.map(r => prisma.videos.update({ where: { id: r.id }, data: { thumbnailFileId: r.thumbnailFileId } })));
+        this.uploadThumbnailsAsync(repair);
+      }
 
       const newVideos = uniqueBatch.filter(v => !existingIds.has(v.telegramUniqueId));
       
@@ -335,7 +353,8 @@ export class CategoryBot {
             botId: botDbId,
             mediaType: v.mediaType,
             fileSize: v.fileSize,
-            duration: v.duration
+            duration: v.duration,
+            thumbnailFileId: v.thumbnailFileId ?? null,
           })),
           skipDuplicates: true
         });
@@ -352,7 +371,18 @@ export class CategoryBot {
         // Done asynchronously so it never blocks the collection flow.
         const videosWithThumbnails = newVideos.filter(v => v.thumbnailFileId);
         if (videosWithThumbnails.length > 0 && this.token) {
-          this.uploadThumbnailsAsync(videosWithThumbnails);
+          // Look up row ids so each preview is written to exactly its own video
+          const rows = await prisma.videos.findMany({
+            where: { fileId: { in: videosWithThumbnails.map(v => v.fileId) } },
+            select: { id: true, thumbnailFileId: true },
+          });
+          this.uploadThumbnailsAsync(
+            rows.filter(r => r.thumbnailFileId).map(r => ({ id: r.id, thumbnailFileId: r.thumbnailFileId! }))
+          );
+        }
+        const noThumb = newVideos.filter(v => v.mediaType === 'video' && !v.thumbnailFileId).length;
+        if (noThumb > 0) {
+          console.warn(`[${this.name}] ⚠️ ${noThumb} video(s) arrived without a Telegram thumbnail — no preview possible for them`);
         }
       }
     } catch (e) {
@@ -361,32 +391,69 @@ export class CategoryBot {
   }
 
   // ─── Async thumbnail upload — fire and forget ──────────────────────────────
-  private uploadThumbnailsAsync(videos: PendingVideo[]) {
+  // Each item is retried a few times; anything still failing keeps its
+  // thumbnailFileId in the DB and is picked up by backfillMissingThumbnails().
+  private uploadThumbnailsAsync(videos: { id: string; thumbnailFileId: string }[]) {
+    if (videos.length === 0 || !this.bot) return;
     const CONCURRENCY = 5;
     const queue = [...videos];
 
     const worker = async () => {
       while (queue.length > 0) {
         const v = queue.shift();
-        if (!v || !v.thumbnailFileId) continue;
-
-        try {
-          const buffer = await this.downloadTelegramFile(v.thumbnailFileId);
-          const url = await uploadThumbnail(buffer, `thumb_${this.category}_${v.fileId.slice(0, 20)}_${Date.now()}`);
-          await prisma.videos.updateMany({
-            where: { fileId: v.fileId },
-            data: { thumbnailUrl: url }
-          });
-          console.log(`[${this.name}] Thumbnail saved for video ${v.fileId.slice(0, 12)}...`);
-        } catch (err) {
-          console.error(`[${this.name}] Thumbnail upload failed for ${v.fileId.slice(0, 12)}:`, err);
-        }
+        if (!v) continue;
+        await this.uploadOneThumbnail(v.id, v.thumbnailFileId);
       }
     };
 
-    // Fire off parallel workers. We don't await because this is a background task.
     for (let i = 0; i < Math.min(CONCURRENCY, queue.length); i++) {
-      worker();
+      worker().catch(err => console.error(`[${this.name}] Thumbnail worker error:`, err));
+    }
+  }
+
+  private async uploadOneThumbnail(videoId: string, thumbnailFileId: string): Promise<boolean> {
+    const ATTEMPTS = 3;
+    for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+      try {
+        const buffer = await this.downloadTelegramFile(thumbnailFileId);
+        const url = await uploadThumbnail(buffer, `thumb_${this.category}_${videoId}`);
+        await prisma.videos.update({ where: { id: videoId }, data: { thumbnailUrl: url } });
+        console.log(`[${this.name}] Thumbnail saved for video ${videoId}`);
+        return true;
+      } catch (err: any) {
+        if (attempt === ATTEMPTS) {
+          console.error(`[${this.name}] Thumbnail upload failed for ${videoId} after ${ATTEMPTS} tries (will retry later):`, err?.message ?? err);
+          return false;
+        }
+        await new Promise(r => setTimeout(r, 2000 * attempt));
+      }
+    }
+    return false;
+  }
+
+  // ─── Retry previews that never got saved ──────────────────────────────────
+  // Run periodically from the cron job. Only this bot can download its own file_ids.
+  private backfillRunning = false;
+  async backfillMissingThumbnails(limit = 100): Promise<{ tried: number; saved: number }> {
+    if (!this.bot || this.backfillRunning) return { tried: 0, saved: 0 };
+    this.backfillRunning = true;
+    try {
+      const record = await this.getBotRecord();
+      if (!record) return { tried: 0, saved: 0 };
+      const rows = await prisma.videos.findMany({
+        where: { botId: record.id, mediaType: 'video', thumbnailUrl: null, thumbnailFileId: { not: null } },
+        select: { id: true, thumbnailFileId: true },
+        orderBy: { collectedAt: 'desc' },
+        take: limit,
+      });
+      let saved = 0;
+      for (const r of rows) {
+        if (await this.uploadOneThumbnail(r.id, r.thumbnailFileId!)) saved++;
+      }
+      if (rows.length > 0) console.log(`[${this.name}] Preview backfill: ${saved}/${rows.length} saved`);
+      return { tried: rows.length, saved };
+    } finally {
+      this.backfillRunning = false;
     }
   }
 
@@ -394,15 +461,26 @@ export class CategoryBot {
   private async downloadTelegramFile(fileId: string): Promise<Buffer> {
     if (!this.bot) throw new Error(`${this.name} has no bot instance`);
     const file = await this.bot.api.getFile(fileId);
+    if (!file.file_path) throw new Error('Telegram returned no file_path');
     const url = `https://api.telegram.org/file/bot${this.token}/${file.file_path}`;
 
     return new Promise((resolve, reject) => {
-      https.get(url, (res) => {
+      const req = https.get(url, (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          return reject(new Error(`Telegram file download HTTP ${res.statusCode}`));
+        }
         const chunks: Buffer[] = [];
         res.on('data', (chunk) => chunks.push(chunk));
-        res.on('end', () => resolve(Buffer.concat(chunks)));
+        res.on('end', () => {
+          const buf = Buffer.concat(chunks);
+          if (buf.length === 0) return reject(new Error('Empty thumbnail download'));
+          resolve(buf);
+        });
         res.on('error', reject);
-      }).on('error', reject);
+      });
+      req.setTimeout(30_000, () => req.destroy(new Error('Telegram file download timed out')));
+      req.on('error', reject);
     });
   }
 

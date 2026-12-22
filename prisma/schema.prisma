@@ -194,6 +194,7 @@ model Videos {
   fileId           String   @unique // Telegram file_id
   telegramUniqueId String?  @unique // Telegram file_unique_id (prevents duplicates)
   thumbnailUrl     String? // Cloudinary thumbnail URL (extracted on upload)
+  thumbnailFileId  String? // Telegram thumbnail file_id (kept so failed preview uploads can be retried)
   category         String   // Free-form category slug
   botId            String
   mediaType        String   @default("video") // "video" | "photo"
