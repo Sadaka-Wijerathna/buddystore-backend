@@ -55,16 +55,49 @@ async function destroyPdfFiles(urls: (string | null | undefined)[]): Promise<voi
 // PUBLIC ENDPOINTS
 // ═══════════════════════════════════════════════════════════════════════════════
 
+/** Fields every public series list returns: counts for the Replies / Views columns. */
+const seriesListInclude = { _count: { select: { pdfs: true, comments: true } } } as const;
+type SeriesListRow = {
+  id: string; slug: string; title: string; keywords: string | null; bannerUrl: string | null;
+  viewCount: number; updatedAt: Date; _count: { pdfs: number; comments: number };
+};
+const toSeriesListItem = (s: SeriesListRow) => ({
+  id: s.id,
+  slug: s.slug,
+  title: s.title,
+  keywords: s.keywords,
+  bannerUrl: s.bannerUrl,
+  pdfCount: s._count.pdfs,
+  replyCount: s._count.comments, // comments + replies, like a forum's "Replies"
+  viewCount: s.viewCount,
+  updatedAt: s.updatedAt,
+});
+
+// One view per visitor per series every 30 minutes, so refreshing doesn't inflate it.
+const VIEW_WINDOW_MS = 30 * 60 * 1000;
+const recentViews = new Map<string, number>();
+export function shouldCountView(visitor: string, seriesId: string, now = Date.now()): boolean {
+  if (recentViews.size > 50_000) {
+    for (const [k, t] of recentViews) if (now - t > VIEW_WINDOW_MS) recentViews.delete(k);
+  }
+  const key = `${visitor}:${seriesId}`;
+  const last = recentViews.get(key);
+  if (last !== undefined && now - last < VIEW_WINDOW_MS) return false;
+  recentViews.set(key, now);
+  return true;
+}
+
 // GET /api/v1/public/pdf-categories
 export const getPublicPdfCategories = async (_req: Request, res: Response): Promise<void> => {
   try {
     const categories = await prisma.pdfCategory.findMany({
       orderBy: { order: 'asc' },
       include: {
-        directSeries: { select: { title: true, slug: true } },
+        // updatedAt feeds the sitemap's <lastmod>
+        directSeries: { select: { title: true, slug: true, updatedAt: true } },
         subcategories: {
           orderBy: { order: 'asc' },
-          include: { series: { select: { title: true, slug: true } } },
+          include: { series: { select: { title: true, slug: true, updatedAt: true } } },
         },
       },
     });
@@ -89,20 +122,9 @@ export const getPublicPdfSeries = async (req: Request, res: Response): Promise<v
     const series = await prisma.pdfSeries.findMany({
       where: { subcategoryId: subcategory.id },
       orderBy: { createdAt: 'asc' },
-      include: { _count: { select: { pdfs: true } } },
+      include: seriesListInclude,
     });
-    res.json({
-      success: true,
-      data: series.map((s) => ({
-        id: s.id,
-        slug: s.slug,
-        title: s.title,
-        keywords: s.keywords,
-        bannerUrl: s.bannerUrl,
-        pdfCount: s._count.pdfs,
-        updatedAt: s.updatedAt,
-      })),
-    });
+    res.json({ success: true, data: series.map(toSeriesListItem) });
   } catch (error) {
     console.error('[getPublicPdfSeries]', error);
     res.status(500).json({ success: false, message: 'Server error' });
@@ -123,27 +145,17 @@ export const getPublicPdfSeriesByCategory = async (req: Request, res: Response):
     const series = await prisma.pdfSeries.findMany({
       where: { categoryId: category.id },
       orderBy: { createdAt: 'asc' },
-      include: { _count: { select: { pdfs: true } } },
+      include: seriesListInclude,
     });
-    res.json({
-      success: true,
-      data: series.map((s) => ({
-        id: s.id,
-        slug: s.slug,
-        title: s.title,
-        keywords: s.keywords,
-        bannerUrl: s.bannerUrl,
-        pdfCount: s._count.pdfs,
-        updatedAt: s.updatedAt,
-      })),
-    });
+    res.json({ success: true, data: series.map(toSeriesListItem) });
   } catch (error) {
     console.error('[getPublicPdfSeriesByCategory]', error);
     res.status(500).json({ success: false, message: 'Server error' });
   }
 };
 
-// GET /api/v1/public/pdfs/download/:id
+// GET /api/v1/public/pdfs/download/:id            → downloads the PDF
+// GET /api/v1/public/pdfs/download/:id?inline=1   → opens it in the browser's PDF viewer to read
 export const downloadFreePdf = async (req: Request, res: Response): Promise<void> => {
   try {
     const id = String(req.params.id);
@@ -157,10 +169,16 @@ export const downloadFreePdf = async (req: Request, res: Response): Promise<void
     const safeName = `${pdf.title.replace(/"/g, '')}.pdf`;
     const encodedName = encodeURIComponent(safeName).replace(/'/g, '%27').replace(/\(/g, '%28').replace(/\)/g, '%29');
 
+    // inline: the browser shows it in its PDF viewer; attachment: it saves the file.
+    // Either way the real (Sinhala) name is kept if the reader saves it.
+    const inline = req.query.inline === '1' || req.query.inline === 'true';
+    // The site-wide CSP (object-src 'none') can stop the browser's built-in PDF viewer;
+    // it's meant for HTML pages, so leave it off a PDF that is opened to read.
+    if (inline) res.removeHeader('Content-Security-Policy');
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="download.pdf"; filename*=UTF-8''${encodedName}`
+      `${inline ? 'inline' : 'attachment'}; filename="download.pdf"; filename*=UTF-8''${encodedName}`
     );
     res.setHeader('Cache-Control', 'no-cache');
 
@@ -212,12 +230,39 @@ export const getPublicPdfs = async (req: Request, res: Response): Promise<void> 
     const seriesSlug = String(req.params.seriesSlug);
     const series = await prisma.pdfSeries.findUnique({
       where: { slug: seriesSlug },
-      include: { pdfs: { orderBy: { order: 'asc' } } },
+      include: {
+        pdfs: { orderBy: { order: 'asc' } },
+        // Where it lives, for breadcrumbs and "more in this topic" on the public page
+        subcategory: { select: { slug: true, title: true, category: { select: { slug: true, title: true } } } },
+        category: { select: { slug: true, title: true } },
+        _count: { select: { comments: true } },
+      },
     });
     if (!series) {
       res.status(404).json({ success: false, message: 'Series not found' });
       return;
     }
+    // Count the view without touching updatedAt (Prisma's @updatedAt only fires on Prisma updates)
+    if (shouldCountView(req.ip || 'unknown', series.id)) {
+      prisma.$executeRaw`UPDATE "pdf_series" SET "viewCount" = "viewCount" + 1 WHERE "id" = ${series.id}`
+        .catch((err) => console.error('[getPublicPdfs] view count', err));
+    }
+    // A few other series from the same topic, most viewed first (internal links for SEO)
+    const related = await prisma.pdfSeries.findMany({
+      where: {
+        id: { not: series.id },
+        ...(series.subcategoryId ? { subcategoryId: series.subcategoryId } : { categoryId: series.categoryId }),
+      },
+      orderBy: [{ viewCount: 'desc' }, { updatedAt: 'desc' }],
+      take: 12,
+      select: { slug: true, title: true, bannerUrl: true },
+    });
+    const topic = series.subcategory
+      ? { slug: series.subcategory.slug, title: series.subcategory.title, parent: series.subcategory.category }
+      : series.category
+        ? { slug: series.category.slug, title: series.category.title, parent: null }
+        : null;
+
     res.json({
       success: true,
       data: {
@@ -226,6 +271,11 @@ export const getPublicPdfs = async (req: Request, res: Response): Promise<void> 
         title: series.title,
         keywords: series.keywords,
         bannerUrl: series.bannerUrl,
+        updatedAt: series.updatedAt,
+        createdAt: series.createdAt,
+        replyCount: series._count?.comments ?? 0,
+        topic,
+        related,
         pdfs: series.pdfs.map((p) => ({
           id: p.id,
           title: p.title,

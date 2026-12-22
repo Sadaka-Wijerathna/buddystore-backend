@@ -36,17 +36,27 @@ type CommentRow = {
   userId: string;
   seriesId: string;
   replyTo?: { userId: string } | null;
-  _count?: { replies: number };
+  _count?: { replies?: number; likes?: number };
+  likes?: { value: number }[];
 };
 
-const commentSelect = {
-  id: true,
-  body: true,
-  createdAt: true,
-  userId: true,
-  seriesId: true,
-  replyTo: { select: { userId: true } },
-} as const;
+/** Fields for a comment row; `withReplies` adds the reply count (top-level comments). */
+function commentSelect(viewer: Viewer, withReplies = false) {
+  return {
+    id: true,
+    body: true,
+    createdAt: true,
+    userId: true,
+    seriesId: true,
+    replyTo: { select: { userId: true } },
+    _count: { select: { likes: { where: { value: 1 } }, ...(withReplies && { replies: true }) } },
+    // Only the viewer's own reaction — never who else reacted
+    ...(viewer?.id && { likes: { where: { userId: viewer.id }, select: { value: true }, take: 1 } }),
+  };
+}
+
+type Reaction = 'like' | 'dislike' | null;
+const reactionName = (v?: number): Reaction => (v === 1 ? 'like' : v === -1 ? 'dislike' : null);
 
 /** What the browser sees of a comment: never a user id, only colours. */
 function toClient(c: CommentRow, viewer: Viewer) {
@@ -58,7 +68,9 @@ function toClient(c: CommentRow, viewer: Viewer) {
     color: commentColor(c.seriesId, c.userId),
     isMine: mine,
     canDelete: mine || viewer?.role === 'ADMIN',
-    ...(c._count && { replyCount: c._count.replies }),
+    likeCount: c._count?.likes ?? 0,
+    myReaction: reactionName(c.likes?.[0]?.value),
+    ...(c._count?.replies !== undefined && { replyCount: c._count.replies }),
     ...(c.replyTo && {
       replyTo: { color: commentColor(c.seriesId, c.replyTo.userId), isMine: !!viewer?.id && c.replyTo.userId === viewer.id },
     }),
@@ -93,7 +105,7 @@ export const getSeriesComments = async (req: AuthRequest, res: Response): Promis
         where,
         orderBy: { createdAt: oldestFirst ? 'asc' : 'desc' },
         take: PAGE_SIZE + 1,
-        select: { ...commentSelect, _count: { select: { replies: true } } },
+        select: commentSelect(req.user, true),
       }),
       prisma.pdfComment.count({ where: { seriesId: series.id } }), // comments + replies, like YouTube
     ]);
@@ -120,7 +132,7 @@ export const getCommentReplies = async (req: AuthRequest, res: Response): Promis
       where: { parentId: String(req.params.id), ...(cursor && { createdAt: { gt: cursor } }) },
       orderBy: { createdAt: 'asc' },
       take: PAGE_SIZE + 1,
-      select: commentSelect,
+      select: commentSelect(req.user),
     });
     res.json({
       success: true,
@@ -191,7 +203,7 @@ export const createSeriesComment = async (req: AuthRequest, res: Response): Prom
 
     const comment = await prisma.pdfComment.create({
       data: { seriesId: series.id, userId, body, parentId, replyToId },
-      select: commentSelect,
+      select: commentSelect(req.user),
     });
 
     res.status(201).json({
@@ -227,3 +239,40 @@ export const deleteSeriesComment = async (req: AuthRequest, res: Response): Prom
     res.status(500).json({ success: false, message: 'Server error' });
   }
 };
+
+// PUT /api/v1/public/pdfs/comments/:id/like      { reaction: 'like' | 'dislike' }  (default like)
+// DELETE /api/v1/public/pdfs/comments/:id/like   remove your like or dislike
+// Like YouTube: anyone signed in can react to any comment, their own included.
+// Idempotent; replies with the viewer's reaction and the fresh like count.
+async function setReaction(req: AuthRequest, res: Response, reaction: Reaction): Promise<void> {
+  try {
+    const userId = req.user!.id;
+    const commentId = String(req.params.id);
+    const comment = await prisma.pdfComment.findUnique({ where: { id: commentId }, select: { id: true } });
+    if (!comment) {
+      res.status(404).json({ success: false, message: 'That comment was deleted' });
+      return;
+    }
+
+    if (reaction) {
+      const value = reaction === 'dislike' ? -1 : 1;
+      await prisma.pdfCommentLike.upsert({
+        where: { commentId_userId: { commentId, userId } },
+        create: { commentId, userId, value },
+        update: { value },
+      });
+    } else {
+      await prisma.pdfCommentLike.deleteMany({ where: { commentId, userId } });
+    }
+
+    const likeCount = await prisma.pdfCommentLike.count({ where: { commentId, value: 1 } });
+    res.json({ success: true, data: { myReaction: reaction, likeCount } });
+  } catch (error) {
+    console.error('[setCommentReaction]', error);
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+}
+
+export const likeSeriesComment = (req: AuthRequest, res: Response) =>
+  setReaction(req, res, req.body?.reaction === 'dislike' ? 'dislike' : 'like');
+export const unlikeSeriesComment = (req: AuthRequest, res: Response) => setReaction(req, res, null);

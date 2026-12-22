@@ -53,6 +53,7 @@ model User {
   pushSubscriptions PushSubscription[]
   superBadge        SuperBadge?
   pdfComments       PdfComment[]
+  pdfCommentLikes   PdfCommentLike[]
 
   @@map("users")
 }
@@ -416,6 +417,9 @@ model PdfSeries {
   category      PdfCategory?    @relation(fields: [categoryId], references: [id], onDelete: Cascade)
   pdfs          FreePdf[]
   comments      PdfComment[]
+  // Times the series page was opened (counted once per visitor per 30 min).
+  // Bumped with raw SQL so it doesn't move updatedAt ("Updated x ago").
+  viewCount     Int             @default(0)
   createdAt     DateTime        @default(now())
   updatedAt     DateTime        @updatedAt
 
@@ -454,11 +458,27 @@ model PdfComment {
   replies   PdfComment[] @relation("PdfCommentThread")
   replyTo   PdfComment?  @relation("PdfCommentReplyTo", fields: [replyToId], references: [id], onDelete: SetNull)
   answers   PdfComment[] @relation("PdfCommentReplyTo")
+  likes     PdfCommentLike[]
 
   @@index([seriesId, createdAt])
   @@index([userId, createdAt])
   @@index([parentId, createdAt])
   @@map("pdf_comments")
+}
+
+// One reaction per person per comment: value 1 = like, -1 = dislike (like YouTube,
+// only the like count is shown). Who reacted is never shown.
+model PdfCommentLike {
+  commentId String
+  userId    String
+  value     Int        @default(1)
+  createdAt DateTime   @default(now())
+  comment   PdfComment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([commentId, userId])
+  @@index([userId])
+  @@map("pdf_comment_likes")
 }
 
 // ─────────────────────────────────────────

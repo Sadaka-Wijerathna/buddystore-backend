@@ -167,6 +167,45 @@ describe('Series comments', () => {
     expect(res.body.data).toEqual({ removed: 5 });
   });
 
+  it("shows like counts and your own reaction, but never who reacted", async () => {
+    db.pdfComment.findMany.mockResolvedValue([
+      { id: 'c1', body: 'x', createdAt: new Date(), userId: OTHER_USER, seriesId: SERIES.id, _count: { replies: 0, likes: 7 }, likes: [{ value: 1 }] },
+      { id: 'c2', body: 'y', createdAt: new Date(), userId: OTHER_USER, seriesId: SERIES.id, _count: { replies: 0, likes: 0 }, likes: [{ value: -1 }] },
+      { id: 'c3', body: 'z', createdAt: new Date(), userId: USER_ID, seriesId: SERIES.id, _count: { replies: 0, likes: 2 }, likes: [] },
+    ] as never);
+    db.pdfComment.count.mockResolvedValue(3);
+    const res = await asUser(request(app).get('/api/v1/public/pdfs/s/comments'));
+    expect(res.body.data.comments.map((c: { likeCount: number; myReaction: string | null }) => [c.likeCount, c.myReaction]))
+      .toEqual([[7, 'like'], [0, 'dislike'], [2, null]]);
+    expect(JSON.stringify(res.body)).not.toContain(USER_ID);
+  });
+
+  it('likes, dislikes and clears a reaction — own comments too, like YouTube', async () => {
+    db.pdfComment.findUnique.mockResolvedValue({ id: 'c1' } as never);
+    db.pdfCommentLike.count.mockResolvedValue(3);
+    const liked = await asUser(request(app).put('/api/v1/public/pdfs/comments/c1/like'));
+    expect(liked.status).toBe(200);
+    expect(liked.body.data).toEqual({ myReaction: 'like', likeCount: 3 });
+    expect(db.pdfCommentLike.upsert).toHaveBeenLastCalledWith(expect.objectContaining({ create: { commentId: 'c1', userId: USER_ID, value: 1 } }));
+
+    db.pdfCommentLike.count.mockResolvedValue(2);
+    const disliked = await asUser(request(app).put('/api/v1/public/pdfs/comments/c1/like').send({ reaction: 'dislike' }));
+    expect(disliked.body.data).toEqual({ myReaction: 'dislike', likeCount: 2 });
+    expect(db.pdfCommentLike.upsert).toHaveBeenLastCalledWith(expect.objectContaining({ update: { value: -1 } }));
+    expect(db.pdfCommentLike.count).toHaveBeenLastCalledWith({ where: { commentId: 'c1', value: 1 } });
+
+    const cleared = await asUser(request(app).delete('/api/v1/public/pdfs/comments/c1/like'));
+    expect(cleared.body.data).toEqual({ myReaction: null, likeCount: 2 });
+    expect(db.pdfCommentLike.deleteMany).toHaveBeenCalledWith({ where: { commentId: 'c1', userId: USER_ID } });
+  });
+
+  it("can't react to a deleted comment or as a guest", async () => {
+    db.pdfComment.findUnique.mockResolvedValue(null);
+    expect((await asUser(request(app).put('/api/v1/public/pdfs/comments/gone/like'))).status).toBe(404);
+    expect((await request(app).put('/api/v1/public/pdfs/comments/c1/like')).status).toBe(401);
+    expect(db.pdfCommentLike.upsert).not.toHaveBeenCalled();
+  });
+
   it('cleans bodies', () => {
     expect(cleanCommentBody(' a\r\n\r\n\r\n\r\nb ')).toBe('a\n\nb');
     expect(cleanCommentBody(42)).toBe('');

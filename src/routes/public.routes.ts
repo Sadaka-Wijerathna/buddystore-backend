@@ -227,6 +227,8 @@ router.get(
 );
 router.post('/pdfs/:seriesSlug/comments', authenticate, pdfCommentController.createSeriesComment);
 router.delete('/pdfs/comments/:id', authenticate, pdfCommentController.deleteSeriesComment);
+router.put('/pdfs/comments/:id/like', authenticate, pdfCommentController.likeSeriesComment);
+router.delete('/pdfs/comments/:id/like', authenticate, pdfCommentController.unlikeSeriesComment);
 
 /**
  * @swagger
