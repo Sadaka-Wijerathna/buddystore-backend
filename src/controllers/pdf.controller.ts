@@ -576,15 +576,41 @@ export const deletePdfSeries = async (req: AuthRequest, res: Response): Promise<
 export const updatePdfSeries = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const id = String(req.params.id);
-    const { slug, title, keywords } = req.body;
-    if (!slug && !title && keywords === undefined) {
-      res.status(400).json({ success: false, message: 'At least slug, title, or keywords is required' });
+    const { slug, title, keywords, categoryId, subcategoryId } = req.body;
+    if (!slug && !title && keywords === undefined && !categoryId && !subcategoryId) {
+      res.status(400).json({ success: false, message: 'At least slug, title, keywords, categoryId or subcategoryId is required' });
       return;
     }
-    const data: { slug?: string; title?: string; keywords?: string | null } = {};
+    if (categoryId && subcategoryId) {
+      res.status(400).json({ success: false, message: 'Send either categoryId or subcategoryId, not both' });
+      return;
+    }
+    const data: {
+      slug?: string; title?: string; keywords?: string | null;
+      categoryId?: string | null; subcategoryId?: string | null;
+    } = {};
     if (slug) data.slug = slug;
     if (title) data.title = title;
     if (keywords !== undefined) data.keywords = keywords;
+
+    // Move: a series sits either directly in a category or in a subcategory, never both.
+    if (subcategoryId) {
+      const sub = await prisma.pdfSubCategory.findUnique({ where: { id: String(subcategoryId) }, select: { id: true } });
+      if (!sub) {
+        res.status(404).json({ success: false, message: 'Subcategory not found' });
+        return;
+      }
+      data.subcategoryId = sub.id;
+      data.categoryId = null;
+    } else if (categoryId) {
+      const cat = await prisma.pdfCategory.findUnique({ where: { id: String(categoryId) }, select: { id: true } });
+      if (!cat) {
+        res.status(404).json({ success: false, message: 'Category not found' });
+        return;
+      }
+      data.categoryId = cat.id;
+      data.subcategoryId = null;
+    }
 
     await prisma.pdfSeries.update({
       where: { id },
